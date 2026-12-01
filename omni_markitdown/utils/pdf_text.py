@@ -44,6 +44,7 @@ class PLine:
     bbox: BBox
     size: float
     vertical: bool = False
+    spans: Tuple[Tuple[str, float, int], ...] = ()
 
 
 @dataclass
@@ -64,9 +65,13 @@ class Paragraph:
         return join_lines([l.text for l in self.lines])
 
 
-# 康熙部首・CJK部首補助（⾒ ⾏ ⼈ ⻑ など）は見た目が漢字でも別の文字コード。検索・照合で一致しないので通常の漢字に戻す
-_RADICAL_RE = re.compile(r"[⺀-⻿⼀-⿟]")
-_RADICAL_SUPPLEMENT = {"⺟": "母", "⻑": "長", "⻘": "青", "⻝": "食", "⻤": "鬼", "⻄": "西", "⻁": "虎", "⻆": "角", "⻩": "黄", "⻭": "歯", "⻲": "亀", "⻫": "斉", "⻨": "麦", "⻯": "竜", "⻑": "長"}
+# 康熙部首・CJK部首補助・CJK互換漢字（⾒ ⾏ ⼈ ⺠ ⻑ 行 など）は見た目が漢字でも別の文字コード。検索・照合で一致しないので通常の漢字に戻す
+_RADICAL_RE = re.compile(r"[⺀-⻿⼀-⿟\uF900-\uFAFF]")
+_RADICAL_SUPPLEMENT = {
+    "⺟": "母", "⺠": "民", "⻑": "長", "⻘": "青", "⻝": "食", "⻤": "鬼",
+    "⻄": "西", "⻁": "虎", "⻆": "角", "⻩": "黄", "⻭": "歯", "⻲": "亀",
+    "⻫": "斉", "⻨": "麦", "⻯": "竜",
+}
 
 
 def normalize_radicals(text: str) -> str:
@@ -80,6 +85,79 @@ def normalize_radicals(text: str) -> str:
 
 
 SENTENCE_END_RE = re.compile(r"[。．.!?！？」』）)\]】:：]$")
+_PROSE_STRUCTURAL_START_RE = re.compile(
+    r"^(?:"
+    r"#{1,6}\s|[>\|\-\*]{1,3}\s|---+$|[―─＿_＝=]{3,}|…|"
+    r"[①-⑳❶-❿⑴-⒇⒈-⒛Ⅰ-Ⅻⅰ-ⅹ]|"
+    r"[・•●◎○□■△▲◇◆★☆※▶▷▸►⇒→←↓↑⇔↔∵∴＊]|"
+    r"[〈【＜《〔［]|"
+    r"[（\(](?:[０-９\d]{1,2}|[ア-ンアイウエオa-zA-Z]|[ⅰ-ⅹ]{1,3})[）\)]|"
+    r"[０-９\d]{1,2}(?:[、．.]|[\)）](?![、，,]))|"
+    r"[ア-ンアイウエオ][、．.]|[ⅰ-ⅹ]{1,3}[\.、\)]|"
+    r"第[０-９\d一二三四五六七八九十百]+(?:[章節編款]|[条項号](?=[\s　]|$))|"
+    r"(?:最判|最大判|最決|東京高判|大阪高判|福岡高判|名古屋高判|仙台高判|札幌高判|広島高判|高松高判|東京地判|大阪地判)|"
+    r"(?:判旨|事案|参照|出典|参考|Ex[.)）\s]|Cf[.)）\s]|cf[.)）\s])"
+    r")"
+)
+_CONT_PUNCT_START_RE = re.compile(r"^[、。．.，,）\)」』\]］】〉＞]")
+_CONT_PARTICLE_START_RE = re.compile(r"^[がをにへとでからよりもて、。）」]")
+_STANDALONE_SUBHEADING_START_RE = re.compile(r"^[○〇●◎▶▷▸►★☆【〈〔＜①-⑳]")
+_PARENS_RE = re.compile(r"[（\(][^（）\(\)]*[）\)]")
+_QUESTION_END_RE = re.compile(r"(?:する|なる|ある|いる|できる|ない|べき|よい|良い|趣旨|もの|否)か$")
+_CITATION_OR_HEADER_END_RE = re.compile(r"(?:頁|事件|参照|略|編|版)[」』）\)\]]*$")
+
+
+def should_join_japanese_prose(prev: str, curr: str, min_prev_len: int = 20) -> bool:
+    """文の途中で改行された2つの日本語本文段落を連結すべきか判定する"""
+    p = prev.strip()
+    c = curr.strip()
+    if not p or not c:
+        return False
+    special = ("#", "|", ">", "---", "![", "- ", "* ", "```")
+    if p.startswith(special) or c.startswith(special):
+        return False
+    if re.match(r"^\d+\.\s", p) or re.match(r"^\d+\.\s", c):
+        return False
+    if _CONT_PUNCT_START_RE.match(c):
+        return True
+    if _PROSE_STRUCTURAL_START_RE.match(c):
+        return False
+    if _STANDALONE_SUBHEADING_START_RE.match(p):
+        p_no_parens = _PARENS_RE.sub("", p).strip()
+        if (p.startswith("【") and p.endswith("】")) or (
+            "。" not in p_no_parens and "、" not in p_no_parens and len(p_no_parens) <= 35
+        ):
+            return False
+    if ends_sentence(p):
+        return False
+    if _QUESTION_END_RE.search(p) and not _CONT_PARTICLE_START_RE.match(c):
+        return False
+    if _CITATION_OR_HEADER_END_RE.search(p) and len(p) < 60 and not _CONT_PARTICLE_START_RE.match(c):
+        return False
+    if len(p) < min_prev_len:
+        if p[-1] in "、，,（(「『" and len(p) >= 8:
+            return True
+        return False
+    return True
+
+
+def clean_cell_lines(paras: Sequence[str]) -> str:
+    """表セル内の段落・ソフト改行の途中切れを結合し、意図的な改行のみ <br> にする"""
+    raw_lines: List[str] = []
+    for p in paras:
+        for ln in p.splitlines():
+            s = ln.strip()
+            if s:
+                raw_lines.append(s)
+    if not raw_lines:
+        return ""
+    merged = [raw_lines[0]]
+    for ln in raw_lines[1:]:
+        if should_join_japanese_prose(merged[-1], ln, min_prev_len=8):
+            merged[-1] = join_lines([merged[-1], ln])
+        else:
+            merged.append(ln)
+    return "<br>".join(merged).replace("|", "\\|")
 
 
 def ends_sentence(text: str) -> bool:
@@ -158,7 +236,7 @@ def join_lines(lines: Sequence[str]) -> str:
 def assemble_lines(page, exclude: Sequence[BBox] = ()) -> List[PLine]:
     """ページの全文字を座標で行に組み立て直す（exclude の矩形内の文字は除く）"""
     raw = page.get_text("rawdict", flags=pymupdf.TEXT_PRESERVE_WHITESPACE | pymupdf.TEXT_PRESERVE_LIGATURES)
-    chars: List[Tuple[BBox, str, float]] = []
+    chars: List[Tuple[BBox, str, float, int]] = []
     others: List[PLine] = []
 
     def excluded(bb: BBox) -> bool:
@@ -178,22 +256,25 @@ def assemble_lines(page, exclude: Sequence[BBox] = ()) -> List[PLine]:
                     others.append(PLine(clean_inline(text), tuple(ln["bbox"]), size, vertical=True))
                 continue
             for sp in ln["spans"]:
+                flags = int(sp.get("flags", 0))
                 for c in sp["chars"]:
                     bb = tuple(c["bbox"])
                     if bb[2] - bb[0] <= 0 and c["c"].isspace():
                         continue
                     if not excluded(bb):
-                        chars.append((bb, c["c"], sp["size"]))
+                        chars.append((bb, c["c"], sp["size"], flags))
 
     # 同じ高さ（文字の縦の中心が近い）の文字を1行に集める
     chars.sort(key=lambda t: ((t[0][1] + t[0][3]) / 2, t[0][0]))
-    rows: List[List[Tuple[BBox, str, float]]] = []
+    rows: List[List[Tuple[BBox, str, float, int]]] = []
     for ch in chars:
         cy = (ch[0][1] + ch[0][3]) / 2
         if rows:
             last = rows[-1]
             ry = sum((c[0][1] + c[0][3]) / 2 for c in last) / len(last)
-            if abs(cy - ry) <= max(ch[2], last[0][2]) * 0.35:
+            is_small_digit = ch[2] <= 7.5 and ch[1].isascii() and ch[1].isdigit()
+            tol = max(ch[2], last[0][2]) * (0.55 if is_small_digit else 0.35)
+            if abs(cy - ry) <= tol:
                 last.append(ch)
                 continue
         rows.append([ch])
@@ -204,7 +285,7 @@ def assemble_lines(page, exclude: Sequence[BBox] = ()) -> List[PLine]:
         size = Counter(round(c[2], 1) for c in row if not c[1].isspace()).most_common(1)
         size = size[0][0] if size else row[0][2]
         # 段の溝（大きな空き）で行を分ける
-        seg: List[Tuple[BBox, str, float]] = []
+        seg: List[Tuple[BBox, str, float, int]] = []
         for ch in row:
             if seg and ch[0][0] - max(c[0][2] for c in seg) > max(size * 1.8, 8):
                 lines.append(_make_line(seg, size))
@@ -229,7 +310,16 @@ def _make_line(seg, size: float) -> PLine:
     text = clean_inline("".join(c[1] for c in seg))
     bb = (min(c[0][0] for c in seg), min(c[0][1] for c in seg),
           max(c[0][2] for c in seg), max(c[0][3] for c in seg))
-    return PLine(text, bb, size)
+    spans: List[Tuple[str, float, int]] = []
+    for c in seg:
+        key_sz = round(c[2], 1)
+        key_fl = c[3] & 1
+        ch = normalize_radicals(c[1])
+        if spans and spans[-1][1] == key_sz and spans[-1][2] == key_fl:
+            spans[-1] = (spans[-1][0] + ch, key_sz, key_fl)
+        else:
+            spans.append((ch, key_sz, key_fl))
+    return PLine(text, bb, size, spans=tuple(spans))
 
 
 # ----------------------------------------------------------------------

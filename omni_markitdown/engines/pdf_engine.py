@@ -16,9 +16,9 @@ import logging
 import re
 import tempfile
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import pymupdf
 
@@ -38,7 +38,10 @@ from omni_markitdown.utils.pdf_text import (
     PLine,
     assemble_lines,
     build_paragraphs,
+    clean_inline,
+    join_lines,
     merge_broken_paragraphs,
+    normalize_radicals,
 )
 from omni_markitdown.utils.ocr_check import extract_check_items
 from omni_markitdown.utils.pdf_annotations import attach_annotations, collect_annotations, free_text_rects
@@ -116,6 +119,144 @@ def _drop_repeated_paragraphs(pages: Dict[int, str]) -> Dict[int, str]:
 
 
 PAGE_LINK_PREFIX = "[📄 原本"
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]{1,4}$")
+_INLINE_FN_REF_RE = re.compile(r"\[\^(\d+)\]")
+_SPACE_AFTER_FN_PUNCT_RE = re.compile(r"(\[\^\d+\])[ 　]+(?=[、。，．・：；！？」』）】〕])")
+
+
+def _split_merged_fn_ids(digits: str, page_fn_ids: Sequence[str]) -> Optional[List[str]]:
+    """'910' のように連結された脚注番号列をページ内の実在脚注ID列 ['9', '10'] へ分解する"""
+    if not page_fn_ids:
+        return None
+    fn_set = set(page_fn_ids)
+    if digits in fn_set:
+        return [digits]
+
+    memo: Dict[int, Optional[List[str]]] = {}
+
+    def dfs(idx: int) -> Optional[List[str]]:
+        if idx == len(digits):
+            return []
+        if idx in memo:
+            return memo[idx]
+        for length in (1, 2):
+            if idx + length <= len(digits):
+                part = digits[idx : idx + length]
+                if part in fn_set:
+                    rest = dfs(idx + length)
+                    if rest is not None:
+                        memo[idx] = [part] + rest
+                        return memo[idx]
+        memo[idx] = None
+        return None
+
+    return dfs(0)
+
+
+def _extract_word_footnotes(
+    lines: Sequence[PLine], page_height: float, ref_body_size: float
+) -> Tuple[List[PLine], Dict[str, str], List[str]]:
+    """Word 出力 PDF のページ下部脚注領域（小数字＋本文）を本文行から分離する"""
+    ordered = sorted(lines, key=lambda l: (round(l.bbox[1], 1), round(l.bbox[0], 1)))
+    fn_defs: Dict[str, str] = {}
+    fn_order: List[str] = []
+    body: List[PLine] = []
+    in_fn_zone = False
+    current_fid: Optional[str] = None
+    max_num_size = min(7.5, ref_body_size * 0.80)
+
+    for ln in ordered:
+        non_empty = [(t, sz, fl) for t, sz, fl in ln.spans if t.strip()]
+        is_fn_start = (
+            not ln.vertical
+            and ln.bbox[1] > page_height * 0.42
+            and len(non_empty) >= 2
+            and _ASCII_DIGITS_RE.match(non_empty[0][0].strip()) is not None
+            and len(non_empty[0][0].strip()) <= 2
+            and non_empty[0][1] <= max_num_size
+        )
+        if is_fn_start:
+            in_fn_zone = True
+            fid = non_empty[0][0].strip()
+            rest = clean_inline("".join(t for t, _, _ in non_empty[1:]))
+            current_fid = fid
+            if fid not in fn_defs:
+                fn_defs[fid] = rest
+                fn_order.append(fid)
+            else:
+                fn_defs[fid] = join_lines([fn_defs[fid], rest])
+        elif in_fn_zone and current_fid is not None and not ln.vertical:
+            fn_defs[current_fid] = join_lines([fn_defs[current_fid], ln.text])
+        else:
+            body.append(ln)
+
+    return body, fn_defs, fn_order
+
+
+def _replace_inline_fn_refs(
+    lines: List[PLine], fn_order: Sequence[str], ref_body_size: float
+) -> List[PLine]:
+    """本文行内の上付き脚注番号を [^N] へ置換する"""
+    if not fn_order:
+        return lines
+    out: List[PLine] = []
+    for ln in lines:
+        if ln.vertical or not ln.spans:
+            out.append(ln)
+            continue
+        parts: List[str] = []
+        changed = False
+        for t, sz, fl in ln.spans:
+            s = t.strip()
+            is_sup = bool(_ASCII_DIGITS_RE.match(s)) and (
+                (fl & 1) or (ref_body_size >= 9.0 and sz <= min(7.5, ref_body_size * 0.75))
+            )
+            if is_sup:
+                split_ids = _split_merged_fn_ids(s, fn_order)
+                if split_ids:
+                    parts.append("".join(f"[^{fid}]" for fid in split_ids))
+                    changed = True
+                    continue
+            parts.append(t)
+        if changed:
+            new_text = _SPACE_AFTER_FN_PUNCT_RE.sub(r"\1", clean_inline("".join(parts)))
+            out.append(replace(ln, text=new_text))
+        else:
+            out.append(ln)
+    return out
+
+
+def _attach_word_footnotes(
+    page_parts: List[str],
+    fn_defs: Dict[str, str],
+    fn_order: Sequence[str],
+    page_num: int,
+    all_notes: List[ExtractedNote],
+) -> List[str]:
+    """[^N] を含む段落の直下に > 📝 脚注 [^N]: ... を差し込む"""
+    if not fn_order:
+        return page_parts
+    emitted = set()
+    out: List[str] = []
+    for part in page_parts:
+        out.append(part)
+        for fid in _INLINE_FN_REF_RE.findall(part):
+            if fid in fn_defs and fid not in emitted:
+                emitted.add(fid)
+                content = normalize_radicals(fn_defs[fid])
+                out.append(f"> 📝 脚注 [^{fid}]: {content}")
+                all_notes.append(
+                    ExtractedNote(note_type="footnote", note_id=fid, content=content, page_number=page_num)
+                )
+    for fid in fn_order:
+        if fid not in emitted:
+            emitted.add(fid)
+            content = normalize_radicals(fn_defs[fid])
+            out.append(f"> 📝 脚注 [^{fid}]: {content}")
+            all_notes.append(
+                ExtractedNote(note_type="footnote", note_id=fid, content=content, page_number=page_num)
+            )
+    return out
 
 
 def _stitch_pages(pages: List[str]) -> List[str]:
@@ -267,6 +408,8 @@ class PdfEngine(BaseEngine):
                     items.append(_Item("table", bb, md))
 
             # 本文
+            fn_defs: Dict[str, str] = {}
+            fn_order: List[str] = []
             if page_idx in ocr_md:
                 if ocr_md[page_idx]:
                     items.append(_Item("text", (0, 0, prect.width, prect.height), ocr_md[page_idx]))
@@ -277,7 +420,17 @@ class PdfEngine(BaseEngine):
                     in_margin = ln.bbox[3] <= h * MARGIN_RATIO or ln.bbox[1] >= h * (1 - MARGIN_RATIO)
                     if in_margin and (_norm_repeat_key(ln.text) in repeat_keys or PAGE_NUMBER_RE.match(ln.text)):
                         continue  # ヘッダー・フッター・ページ番号
+                    if ln.bbox[1] >= h * 0.89 and PAGE_NUMBER_RE.match(ln.text):
+                        continue  # 余白内側のページ番号
                     kept.append(ln)
+                if config.extract_notes and kept:
+                    page_sizes = Counter()
+                    for ln in kept:
+                        page_sizes[round(ln.size * 2) / 2] += len(ln.text.replace(" ", ""))
+                    page_body_size = page_sizes.most_common(1)[0][0] if page_sizes else body_size
+                    ref_body_size = max(body_size, page_body_size)
+                    kept, fn_defs, fn_order = _extract_word_footnotes(kept, h, ref_body_size)
+                    kept = _replace_inline_fn_refs(kept, fn_order, ref_body_size)
                 for para in build_paragraphs(kept):
                     items.append(_Item("text", para.bbox, "", size=para.size, para=para))
 
@@ -322,6 +475,8 @@ class PdfEngine(BaseEngine):
                 for an in annots:
                     all_notes.extend(an.notes)
                 page_parts = attach_annotations(parts, annots)
+                if fn_order:
+                    page_parts = _attach_word_footnotes(page_parts, fn_defs, fn_order, page_num, all_notes)
             else:
                 page_parts = [md for _, md in parts]
 

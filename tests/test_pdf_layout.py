@@ -10,7 +10,7 @@ import pymupdf
 import pytest
 
 from omni_markitdown import convert
-from omni_markitdown.utils.pdf_text import clean_inline
+from omni_markitdown.utils.pdf_text import clean_inline, normalize_radicals
 
 
 def _page(doc):
@@ -164,3 +164,39 @@ def test_bold_double_draw_still_collapsed(tmp_path: Path):
     md = convert(_save(doc, tmp_path / "bold.pdf")).markdown
     assert "重要事項" in md
     assert "重重" not in md and "重要事項重要事項" not in md
+
+
+def test_normalize_radicals_handles_civilian_and_compat():
+    assert normalize_radicals("⺠集⻑⻫行") == "民集長斉行"
+
+
+def test_pdf_extracts_word_style_footnotes_inline(tmp_path: Path):
+    """9.0pt 条文引用が多いページでも 7.0pt のページ下部脚注と本文上付き数字を対応づける"""
+    doc = pymupdf.open()
+    p1 = _page(doc)
+    p1.insert_text((54, 120), "これは全体の標準本文サイズ10.6ptのページである。" * 3, fontname="jp", fontsize=10.6)
+
+    p2 = _page(doc)
+    p2.insert_text((54, 100), "基準の合理性を審査すべきである", fontname="jp", fontsize=10.6)
+    p2.insert_text((215, 97), "7", fontname="helv", fontsize=6.5)
+    p2.insert_text((221, 100), "。さらに連続脚注を確認する", fontname="jp", fontsize=10.6)
+    p2.insert_text((365, 97), "910", fontname="helv", fontsize=6.5)
+    p2.insert_text((380, 100), "。", fontname="jp", fontsize=10.6)
+    for idx in range(12):
+        p2.insert_text((54, 180 + idx * 16), f"第一条 この法律は生活環境を保全することを目的とする第{idx}号。", fontname="jp", fontsize=9.0)
+    p2.insert_text((54, 725), "7", fontname="helv", fontsize=7.0)
+    p2.insert_text((62, 725), "基本行政法〔第四版〕330頁", fontname="jp", fontsize=10.6)
+    p2.insert_text((54, 742), "9", fontname="helv", fontsize=7.0)
+    p2.insert_text((62, 742), "判例百選Ⅰ71事件", fontname="jp", fontsize=10.6)
+    p2.insert_text((54, 758), "10", fontname="helv", fontsize=7.0)
+    p2.insert_text((65, 758), "最判平成24年1月16日", fontname="jp", fontsize=10.6)
+    p2.insert_text((295, 767), "2", fontname="helv", fontsize=10.6)
+
+    result = convert(_save(doc, tmp_path / "word_footnotes.pdf"))
+    md = result.markdown
+    assert "審査すべきである[^7]。さらに連続脚注を確認する[^9][^10]。" in md
+    assert "> 📝 脚注 [^7]: 基本行政法〔第四版〕330頁" in md
+    assert "> 📝 脚注 [^9]: 判例百選Ⅰ71事件" in md
+    assert "> 📝 脚注 [^10]: 最判平成24年1月16日" in md
+    assert len([n for n in result.notes if n.note_type == "footnote"]) == 3
+    assert "\n2\n" not in md

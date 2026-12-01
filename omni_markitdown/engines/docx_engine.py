@@ -14,7 +14,7 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 import docx
 from docx.table import Table
@@ -24,6 +24,40 @@ from omni_markitdown.core.models import ConversionConfig, ConversionResult, Extr
 from omni_markitdown.engines.base import BaseEngine
 from omni_markitdown.utils.assets import save_visual_asset
 from omni_markitdown.utils.file_guard import verify_file_readable
+from omni_markitdown.utils.pdf_text import (
+    clean_cell_lines,
+    join_lines,
+    normalize_radicals,
+    should_join_japanese_prose,
+)
+
+_BOUNDARY = "\x00__DOCX_BOUNDARY__"
+
+
+def _local_tag(el) -> str:
+    return el.tag.split("}")[-1] if "}" in el.tag else el.tag
+
+
+def _iter_txbx_contents(el) -> Iterable:
+    """mc:Fallback を除外しつつ、段落内の w:txbxContent を走査する"""
+    for child in el:
+        tag = _local_tag(child)
+        if tag == "Fallback":
+            continue
+        if tag == "txbxContent":
+            yield child
+        else:
+            yield from _iter_txbx_contents(child)
+
+
+def _iter_direct_notes_nodes(el) -> Iterable:
+    """mc:Fallback および w:txbxContent 内部を除いた段落内ノードを走査する"""
+    for child in el:
+        tag = _local_tag(child)
+        if tag in ("Fallback", "txbxContent"):
+            continue
+        yield child
+        yield from _iter_direct_notes_nodes(child)
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -81,18 +115,37 @@ class DocxEngine(BaseEngine):
         blocks: List[str] = []
         self._walk(doc.element.body, blocks)
 
-        # 連続するリスト項目は空行を挟まずにまとめる
+        # 連続するリスト項目は空行を挟まずにまとめ、文途中の改行は結合する
         out: List[str] = []
+        can_merge_prose = False
         for b in blocks:
+            if b == _BOUNDARY:
+                can_merge_prose = False
+                continue
             kind = self._list_kind(b)
             prev = self._list_kind(out[-1].split("\n", 1)[0]) if out else None
             last = self._list_kind(out[-1].rsplit("\n", 1)[-1]) if out else None
             # 同じ種類のリスト、または前のリストにぶら下がる子項目ならつなげる
             if kind and prev and (kind == prev or kind == "nested" or (last == "nested" and kind == prev)):
                 out[-1] = out[-1] + "\n" + b
+                can_merge_prose = False
+            elif (
+                out
+                and can_merge_prose
+                and kind is None
+                and not b.startswith(("#", "|", ">", "![", "```"))
+                and should_join_japanese_prose(out[-1], b)
+            ):
+                out[-1] = join_lines([out[-1], b])
+                can_merge_prose = True
             else:
                 out.append(b)
-        markdown_text = "\n\n".join(x for x in out if x.strip()).strip()
+                can_merge_prose = (
+                    kind is None and not b.startswith(("#", "|", ">", "![", "```"))
+                )
+        markdown_text = normalize_radicals("\n\n".join(x for x in out if x.strip()).strip())
+        for note in self._notes:
+            note.content = normalize_radicals(note.content)
 
         return ConversionResult(
             markdown=markdown_text,
@@ -117,9 +170,13 @@ class DocxEngine(BaseEngine):
 
     def _walk(self, parent, blocks: List[str]) -> None:
         for el in parent:
-            tag = el.tag.split("}")[-1]
+            tag = _local_tag(el)
             if tag == "p":
                 blocks.extend(self._paragraph(Paragraph(el, self._doc)))
+                for txbx in _iter_txbx_contents(el):
+                    blocks.append(_BOUNDARY)
+                    self._walk(txbx, blocks)
+                    blocks.append(_BOUNDARY)
             elif tag == "tbl":
                 md = self._format_table(Table(el, self._doc))
                 if md:
@@ -308,20 +365,22 @@ class DocxEngine(BaseEngine):
     # ------------------------------------------------------------------
     def _paragraph_notes(self, p_el) -> List[str]:
         out: List[str] = []
-        for ref in p_el.iter(_q("w:footnoteReference")):
-            fid = ref.get(_q("w:id"))
-            if fid in self._footnotes:
-                content = self._footnotes[fid]
-                out.append(f"> 📝 脚注 [^{fid}]: {content}")
-                self._notes.append(ExtractedNote(note_type="footnote", note_id=fid, content=content))
-        for ref in p_el.iter(_q("w:endnoteReference")):
-            eid = ref.get(_q("w:id"))
-            if eid in self._endnotes:
-                content = self._endnotes[eid]
-                out.append(f"> 📝 文末脚注 [^e{eid}]: {content}")
-                self._notes.append(ExtractedNote(note_type="footnote", note_id=f"e{eid}", content=content))
-        cids = [c.get(_q("w:id")) for c in p_el.iter(_q("w:commentRangeStart"))]
-        cids += [c.get(_q("w:id")) for c in p_el.iter(_q("w:commentReference"))]
+        direct_nodes = list(_iter_direct_notes_nodes(p_el))
+        for ref in direct_nodes:
+            tag = _local_tag(ref)
+            if tag == "footnoteReference":
+                fid = ref.get(_q("w:id"))
+                if fid in self._footnotes:
+                    content = self._footnotes[fid]
+                    out.append(f"> 📝 脚注 [^{fid}]: {content}")
+                    self._notes.append(ExtractedNote(note_type="footnote", note_id=fid, content=content))
+            elif tag == "endnoteReference":
+                eid = ref.get(_q("w:id"))
+                if eid in self._endnotes:
+                    content = self._endnotes[eid]
+                    out.append(f"> 📝 文末脚注 [^e{eid}]: {content}")
+                    self._notes.append(ExtractedNote(note_type="footnote", note_id=f"e{eid}", content=content))
+        cids = [c.get(_q("w:id")) for c in direct_nodes if _local_tag(c) in ("commentRangeStart", "commentReference")]
         for cid in cids:
             if cid in self._comments and cid not in self._emitted_comments:
                 self._emitted_comments.add(cid)
@@ -342,7 +401,7 @@ class DocxEngine(BaseEngine):
                     text = ""
                 else:
                     paras = [self._inline_text(p).strip() for p in tc.iter(_q("w:p"))]
-                    text = "<br>".join(p for p in paras if p).replace("|", "\\|").replace("\n", " ")
+                    text = clean_cell_lines(paras)
                 row.append(text)
                 row.extend([""] * (span - 1))
             grid.append(row)
