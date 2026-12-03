@@ -1,0 +1,7 @@
+# このPC（Windows 11・スマート アプリ コントロール有効）で動いた版に固定する（2026-12-03）
+# 最新版の lxml 6.2.1 / pandas 3.1.2 / pymupdf 2.2 は DLL が
+# 「アプリケーション制御ポリシーによってブロック」されて読み込めなかった。
+# インストール: .venv\Scripts\python.exe -m pip install -e ".[ocr]" -c constraints-mamori.txt
+lxml==6.1.0
+pandas==3.1.1
+pymupdf==2.1

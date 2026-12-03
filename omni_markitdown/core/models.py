@@ -53,6 +53,26 @@ class ConversionConfig:
     ocr_check_list: bool = True
     # 1ページあたりの文字数がこれ未満ならスキャンPDFとみなす
     scanned_text_threshold: int = 20
+    # スキャナ・スマホが付けた「見えない文字層」しか無いスキャンページの扱い
+    #   "ocr": OCR し直し、文字層は読み飛ばしの穴埋めに使う（既定） / "keep": 文字層をそのまま使う（v1.1 までの動き）
+    ocr_hidden_text_layer: str = "ocr"
+    # 文字層がある OCR ページで、文字層と照らして読み飛ばし・行頭の番号の抜けを補う
+    ocr_crosscheck_text_layer: bool = True
+    # ブロックの中でも、箇条・ラベル・右端まで届かない行・字下げで改行を残す（False で従来どおり全部つなぐ）
+    ocr_keep_lines: bool = True
+    # チェック欄（□・口・図・凹 など）を画像で確かめて ☑／☐ にする
+    ocr_checkboxes: bool = True
+    # 罫線の表を画像から見つけて Markdown の表にする
+    ocr_tables: bool = True
+    # ページの上端・下端の FAX の送受信記録を本文から外し、1行にまとめる
+    ocr_fax_header: bool = True
+    # 利用者の読み違い辞書（TSV: 誤り<TAB>正しい字。re: で始めると正規表現）
+    ocr_misreads_file: Optional[str] = None
+    # 手直し表（JSON）。変換の最後に当てる（OCR 以外の形式にも当たる）
+    fixes_file: Optional[str] = None
+    # OCR の結果（XML）をキャッシュし、同じ画像は読み直さない
+    ocr_cache: bool = True
+    ocr_cache_dir: Optional[str] = None
     enable_audio_transcription: bool = False
     assets_dir: str = "_assets"
     max_file_size_mb: int = 100

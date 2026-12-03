@@ -50,6 +50,19 @@ def main() -> int:
     parser.add_argument("--ndlocr-cmd", type=str, default=None, help="ndlocr-lite の実行コマンド（PATH に無い場合）")
     parser.add_argument("--transcribe", action="store_true", help="音声のローカル文字起こしを有効化")
     parser.add_argument("--assets-dir", type=str, default="_assets", help="画像アセットの出力先フォルダ名 (デフォルト: _assets)")
+    parser.add_argument("--keep-hidden-text", action="store_true",
+                        help="スキャナ・スマホの見えない文字層があるスキャンページを OCR せず、文字層をそのまま使う（v1.1 までの動き）")
+    parser.add_argument("--no-crosscheck", action="store_true", help="OCR の結果を文字層と照らして補う処理をしない")
+    parser.add_argument("--join-lines", action="store_true",
+                        help="OCR したブロックの中の行をすべてつなぐ（v1.1 までの動き。既定では箇条・書式の改行を残す）")
+    parser.add_argument("--no-checkboxes", action="store_true", help="チェック欄を ☑／☐ に判定しない")
+    parser.add_argument("--no-ocr-tables", action="store_true", help="スキャンの罫線の表を Markdown の表にしない")
+    parser.add_argument("--keep-fax-header", action="store_true", help="FAX の送受信記録の行を本文に残す")
+    parser.add_argument("--misreads", type=str, default=None,
+                        help="読み違い辞書（TSV: 誤り<TAB>正しい字。re: で始めると正規表現）")
+    parser.add_argument("--fixes", type=str, default=None,
+                        help="手直し表（JSON: [{\"old\":…,\"new\":…}, {\"start\":…,\"end\":…,\"new\":…}]）")
+    parser.add_argument("--no-ocr-cache", action="store_true", help="OCR の結果をキャッシュしない")
     parser.add_argument("-v", "--version", action="version", version=f"%(prog)s {__version__}")
 
     args = parser.parse_args()
@@ -66,6 +79,15 @@ def main() -> int:
         ndlocr_command=args.ndlocr_cmd,
         enable_audio_transcription=args.transcribe,
         assets_dir=args.assets_dir,
+        ocr_hidden_text_layer="keep" if args.keep_hidden_text else "ocr",
+        ocr_crosscheck_text_layer=not args.no_crosscheck,
+        ocr_keep_lines=not args.join_lines,
+        ocr_checkboxes=not args.no_checkboxes,
+        ocr_tables=not args.no_ocr_tables,
+        ocr_fax_header=not args.keep_fax_header,
+        ocr_misreads_file=args.misreads,
+        fixes_file=args.fixes,
+        ocr_cache=not args.no_ocr_cache,
     )
 
     # ディレクトリ: 中の対応ファイルをすべて変換する
