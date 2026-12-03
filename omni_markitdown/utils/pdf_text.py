@@ -202,7 +202,11 @@ def normalize_ocr_punctuation(text: str) -> str:
         if re.search(rf"[{_JA}]", inner) or re.fullmatch(r"[0-9０-９a-zA-Zａ-ｚア-ン]{1,3}", inner):
             return f"（{inner}）"
         return m.group(0)
-    return _PAREN_RE.sub(paren, text)
+    text = _PAREN_RE.sub(paren, text)
+    # 行を分けたため開き・閉じが別の段落に入ったかっこ: 日本語に接していれば全角にする
+    text = re.sub(rf"\((?=[{_JA}])", "（", text)
+    text = re.sub(rf"(?<=[{_JA}])\)", "）", text)
+    return text
 
 
 def clean_inline(text: str) -> str:

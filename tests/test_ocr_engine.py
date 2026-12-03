@@ -244,8 +244,10 @@ def test_scanned_pdf_gets_page_link_and_check_file(fake_ndlocr, tmp_path: Path):
     assert "[📄 原本 p.1](_assets/page_p001_" in result.markdown
     assert "[📄 原本 p.2](_assets/page_p002_" in result.markdown
     assert list((tmp_path / "out" / "_assets").glob("page_p00*.jpg"))
-    # 偽 ndlocr の文には数字が無いので照合リストは出ない
-    assert not (tmp_path / "out" / "scan.ocr_check.md").exists()
+    # 偽 ndlocr の文には数字が無いので、金額・日付などの照合項目は出ない
+    # （偽の行は枠に対して文字が少ないので「読み飛ばしの疑い」だけは出る）
+    kinds = {d["kind"] for d in result.metadata["ocr_check"]}
+    assert not kinds & {"金額", "日付", "条番号", "文献", "番号"}
 
 
 BS = chr(92)  # バックスラッシュ

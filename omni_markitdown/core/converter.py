@@ -16,6 +16,7 @@ from omni_markitdown.engines.ocr_engine import OcrEngine
 from omni_markitdown.utils.encoding import setup_utf8_encoding
 from omni_markitdown.utils.file_guard import verify_file_readable
 from omni_markitdown.utils.ocr_check import check_list_markdown
+from omni_markitdown.utils.ocr_post import apply_manual_fixes
 
 TEXT_EXTENSIONS = {".txt", ".md", ".markdown", ".text", ".log"}
 
@@ -65,7 +66,7 @@ class OmniConverter:
 
         for engine in self.engines:
             if engine.can_handle(path):
-                return engine.convert(path, self.config, out_dir)
+                return self._apply_fixes(engine.convert(path, self.config, out_dir))
 
         # プレーンテキスト/Markdownフォールバック。
         # 対応していないバイナリ（.doc / .ppt など）を文字として読むと意味のない文字が出るので、エラーにする
@@ -82,6 +83,15 @@ class OmniConverter:
             source_path=path,
             metadata={"format": "plain_text"}
         )
+
+    def _apply_fixes(self, result: ConversionResult) -> ConversionResult:
+        """手直し表（fixes_file）を最後に当てる。当たらなかったものは警告に出す"""
+        if not self.config.fixes_file:
+            return result
+        result.markdown, missed = apply_manual_fixes(result.markdown, self.config.fixes_file)
+        if missed:
+            result.metadata.setdefault("warnings", []).extend(missed)
+        return result
 
     def iter_supported_files(self, folder: str | Path) -> Iterator[Path]:
         """フォルダ内の変換対象ファイルを順に返す（隠しファイル・Markdown・_assets は除く）"""

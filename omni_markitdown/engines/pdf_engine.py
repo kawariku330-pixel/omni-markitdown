@@ -28,8 +28,9 @@ from omni_markitdown.engines.ocr_engine import (
     INSTALL_HINT,
     OcrUnavailableError,
     is_ocr_available,
-    ocr_images_to_markdown,
+    ocr_pages,
 )
+from omni_markitdown.utils.ocr_textlayer import text_layer_lines
 from omni_markitdown.utils.assets import save_visual_asset
 from omni_markitdown.utils.file_guard import verify_file_readable
 from omni_markitdown.utils.pdf_text import (
@@ -280,6 +281,19 @@ def _stitch_pages(pages: List[str]) -> List[str]:
     return out
 
 
+def _hidden_text_ratio(page) -> float:
+    """文字層のうち、見えない文字（スキャナ・スマホの OCR が付けた透明の文字）の割合"""
+    try:
+        spans = page.get_texttrace()
+    except Exception:
+        return 0.0
+    total = sum(len(s.get("chars", ())) for s in spans)
+    if not total:
+        return 0.0
+    hidden = sum(len(s.get("chars", ())) for s in spans if s.get("type") == 3 or s.get("opacity", 1) == 0)
+    return hidden / total
+
+
 def _looks_like_scan(page) -> bool:
     """ページの大半を覆う画像があるか、文字を図形で描いている（線が非常に多い）か"""
     try:
@@ -334,6 +348,7 @@ class PdfEngine(BaseEngine):
         page_tables: List[List[Tuple[BBox, str]]] = []
         garbage_pages: List[int] = []
         page_looks_scanned: List[bool] = []
+        page_hidden_ratio: List[float] = []
         for page in doc:
             tables = self._find_tables(page)
             exclude = [bb for bb, _ in tables]
@@ -360,6 +375,7 @@ class PdfEngine(BaseEngine):
             margin_keys.update(seen_keys)
             page_text_len.append(n)
             page_looks_scanned.append(_looks_like_scan(page))
+            page_hidden_ratio.append(_hidden_text_ratio(page))
 
         body_size = size_counter.most_common(1)[0][0] if size_counter else 10.0
         heading_sizes = sorted({s for s in size_counter if s >= body_size * 1.15}, reverse=True)
@@ -372,8 +388,14 @@ class PdfEngine(BaseEngine):
         # どのページをOCRするか
         # 文字が少なくても、文字の層があってスキャン画像が無いページ（章の扉など）は OCR しない。
         # OCR すると正しい文字を OCR の推測で上書きしてしまうため
+        # スキャナ・スマホが付けた見えない文字層しか無いスキャンページも OCR する（文字層は照合に使う）。
+        # 見えない文字層はスキャナの OCR の結果で、段組の崩れや読み違いが多いため
+        hidden_layer = [
+            config.ocr_hidden_text_layer == "ocr" and n > 0 and page_looks_scanned[i] and page_hidden_ratio[i] >= 0.8
+            for i, n in enumerate(page_text_len)
+        ]
         scanned = [
-            n == 0 or (n < config.scanned_text_threshold and page_looks_scanned[i])
+            n == 0 or (n < config.scanned_text_threshold and page_looks_scanned[i]) or hidden_layer[i]
             for i, n in enumerate(page_text_len)
         ]
         ocr_targets = [i for i in range(total_pages) if config.enable_ocr or (config.auto_ocr and scanned[i])]
@@ -388,8 +410,9 @@ class PdfEngine(BaseEngine):
                 )
             ocr_targets = []
         ocr_md: Dict[int, str] = {}
+        ocr_issues: Dict[int, List[Dict]] = {}
         if ocr_targets:
-            ocr_md = self._ocr_pages(doc, ocr_targets, config)
+            ocr_md, ocr_issues = self._ocr_pages(doc, ocr_targets, config)
 
         pages_md: List[str] = []
         all_assets: List[VisualAsset] = []
@@ -487,6 +510,7 @@ class PdfEngine(BaseEngine):
                     if link:
                         page_parts.insert(0, link)
                 check_items.extend(extract_check_items(ocr_md[page_idx], page_num))
+                check_items.extend(ocr_issues.get(page_idx, []))
 
             pages_md.append("\n\n".join(page_parts))
 
@@ -506,6 +530,7 @@ class PdfEngine(BaseEngine):
                 "pages_count": total_pages,
                 "is_scanned_likely": any(scanned),
                 "scanned_pages": [i + 1 for i, s in enumerate(scanned) if s],
+                "hidden_text_layer_pages": [i + 1 for i, s in enumerate(hidden_layer) if s],
                 "ocr_pages": sorted(i + 1 for i in ocr_md),
                 "text_length": sum(page_text_len),
                 "garbage_text_pages": [i + 1 for i in garbage_pages],
@@ -564,19 +589,28 @@ class PdfEngine(BaseEngine):
         return text
 
     @staticmethod
-    def _ocr_pages(doc, targets: List[int], config: ConversionConfig) -> Dict[int, str]:
-        """指定ページを画像にして ndlocr-lite で OCR する（16ページずつ。進み具合をログに出す）"""
+    def _ocr_pages(doc, targets: List[int], config: ConversionConfig) -> Tuple[Dict[int, str], Dict[int, List[Dict]]]:
+        """指定ページを画像にして ndlocr-lite で OCR する（16ページずつ。進み具合をログに出す）。
+        文字層があれば、読み飛ばしの穴埋めに使う。照合リストに出す要確認の候補も返す"""
         result: Dict[int, str] = {}
+        issues: Dict[int, List[Dict]] = {}
         chunk = 16
         for start in range(0, len(targets), chunk):
             part = targets[start:start + chunk]
             with tempfile.TemporaryDirectory(prefix="omni_pdfocr_") as tmp:
                 imgs = []
+                layers = []
                 for i in part:
                     p = Path(tmp) / f"page{i + 1:05d}.png"
-                    doc[i].get_pixmap(dpi=_ocr_dpi(doc[i], config)).save(str(p))
+                    dpi = _ocr_dpi(doc[i], config)
+                    doc[i].get_pixmap(dpi=dpi).save(str(p))
                     imgs.append(p)
-                mds = ocr_images_to_markdown(imgs, config)
-            result.update(zip(part, mds))
+                    layers.append(text_layer_lines(doc[i], dpi / 72) if config.ocr_crosscheck_text_layer else None)
+                pages = ocr_pages(imgs, config, text_layers=layers, page_numbers=[i + 1 for i in part])
+            for i, r in zip(part, pages):
+                result[i] = r.markdown
+                issues[i] = r.issues
+                for n in r.notes:
+                    logger.debug("p.%d 文字層で補正: %s", i + 1, n)
             logger.info("OCR %d / %d ページ", min(start + chunk, len(targets)), len(targets))
-        return _drop_repeated_paragraphs(result)
+        return _drop_repeated_paragraphs(result), issues
