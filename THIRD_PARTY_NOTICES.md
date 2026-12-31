@@ -1,6 +1,6 @@
 # Third-party notices / 第三者のライセンス
 
-omni-markitdown 本体のソースコードは MIT License（`LICENSE`）。`LICENSE` は本体のソースだけに適用され、同封の NDLOCR-Lite（`omni_markitdown/_vendor/ndlocr_lite/`）には適用されない。
+omni-markitdown 本体のソースコードは MIT License（`LICENSE`）。`LICENSE` は本体のソースだけに適用され、同封の NDLOCR-Lite（`omni_markitdown/_vendor/ndlocr_lite/`）と MinerU のコード（`omni_markitdown/_vendor/mineru/`）には適用されない。
 このリポジトリに**同封している**ものと、インストール時に**別に入る**ものは、それぞれのライセンスに従う。
 
 ## 1. 同封しているもの
@@ -19,6 +19,21 @@ omni-markitdown 本体のソースコードは MIT License（`LICENSE`）。`LIC
 - 対象: `omni_markitdown/_vendor/ndlocr_lite/model/deim-s-1024x1024.onnx`
 - このモデルはバックボーンに DINOv3 を蒸留した ViT-Tiny を使っており、使用・再配布には **DINOv3 License** にも従う。
 - 全文: `omni_markitdown/_vendor/ndlocr_lite/LICENCE_DEPENDENCIES` 内「DINOv3 License」、https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md
+
+### MinerU（OpenDataLab）
+
+- 場所: `omni_markitdown/_vendor/mineru/`
+- 出典: https://github.com/opendatalab/MinerU （commit 60228aa）
+- 著作権: Copyright (c) Opendatalab. All rights reserved.
+- ライセンス: **MinerU Open Source License**（Apache License 2.0 に追加条件が付いたもの。`omni_markitdown/_vendor/mineru/LICENSE.md`）
+- 追加条件の要点: 月間利用者が 1 億人、または月間売上が 2,000 万米ドルを超える場合は商用ライセンスが必要。オンラインサービスを第三者に提供する場合は、MinerU を使っていることを表示する。
+- 変更: ページのゆがみの補正・レイアウト認識・表の構造の認識に必要な部分だけを写し、一部を書き換えた。ファイルごとの変更は同フォルダの `NOTICE.md`。
+
+### LynxTSR / RapidDoc（MinerU 経由）
+
+- 対象: `omni_markitdown/_vendor/mineru/lynxtsr/`、`omni_markitdown/_vendor/mineru/cell_ocr.py`
+- 著作権: Copyright 2026 B. Sibisrinivas（LynxTSR）
+- ライセンス: **Apache License 2.0**（同フォルダの `LICENSE`、表示は `NOTICE`）
 
 ## 2. インストール時に別に入るもの（このリポジトリには含まない）
 
@@ -39,6 +54,11 @@ omni-markitdown 本体のソースコードは MIT License（`LICENSE`）。`LIC
 | PyYAML / tqdm | OCR（`[ocr]`） | MIT / MIT・MPL-2.0 |
 | faster-whisper / soundfile | 音声（`[audio]`） | MIT / BSD-3-Clause |
 
+### 追加モデル（`--download-models` を実行したときだけ）
+
+- 取得元: https://huggingface.co/opendatalab/MinerU-4.5_models_onnx （**Apache License 2.0**）
+- 使うもの: PP-DocLayoutV4（PaddlePaddle）、LynxTSR の `eyes_splitter.onnx`・`head.onnx`
+
 ### PyMuPDF（AGPL-3.0）について
 
 PyMuPDF は AGPL-3.0 のライブラリで、このリポジトリには含まず、利用者の環境に `pip` で入る。
@@ -50,4 +70,5 @@ omni-markitdown 本体の MIT は変わらないが、PyMuPDF と組み合わせ
 コードの一部の考え方を参考にした（同封はしていない）。
 
 - Microsoft MarkItDown（MIT）: 多形式の変換。インストール時の依存として使用。
+- MinerU（OpenDataLab、MinerU Open Source License = Apache-2.0 に追加条件）: ページをまたぐ表の結合、壊れた文字だけの OCR 補正、ページ範囲を区切った読み取りは、考え方だけを参考に自前で書いた（写したコードは上の「1. 同封しているもの」）。
 - DeepTutor（HKUDS、Apache-2.0）: 図表画像をページ番号とハッシュ値で保存し、Markdown からリンクする方式。

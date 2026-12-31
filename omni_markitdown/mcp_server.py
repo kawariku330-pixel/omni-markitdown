@@ -24,6 +24,8 @@ def convert_to_markdown(
     extract_notes: bool = True,
     transcribe_audio: bool = False,
     ocr: bool = False,
+    pages: Optional[str] = None,
+    page_markers: bool = False,
 ) -> str:
     """あらゆるファイル（Word, PDF, Excel, PPTX, 音声, 画像, 日本語スキャン文献）を高精度なMarkdownに変換します。
 
@@ -33,6 +35,8 @@ def convert_to_markdown(
         extract_notes: Word/PDFの脚注・コメント・注釈をインライン展開するかどうか (デフォルト: True)
         transcribe_audio: 音声ファイルのローカル文字起こしを行うかどうか (デフォルト: False)
         ocr: 画像・PDFを必ず ndlocr-lite でOCRするかどうか。False でもスキャンページは OCR が使えれば自動でOCRする (デフォルト: False)
+        pages: 変換する PDF のページ（例: "1-3,8,20-"）。長い PDF を少しずつ読むときに使う。総ページ数は inspect_document で分かる (デフォルト: 全ページ)
+        page_markers: 各ページの先頭に原本のページ番号の目印 <!-- p.12 --> を置くかどうか。出典のページを示したいときに使う (デフォルト: False)
     """
     path = Path(file_path).resolve()
     if not path.exists():
@@ -43,6 +47,8 @@ def convert_to_markdown(
         extract_notes=extract_notes,
         enable_audio_transcription=transcribe_audio,
         enable_ocr=ocr,
+        pages=pages,
+        page_markers=page_markers,
     )
     try:
         result = OmniConverter(config=config).convert(path)

@@ -2,6 +2,7 @@
 
 - 見出し: 本文より大きい文字サイズの行を、大きい順に # / ## / ### にする
 - 表: PyMuPDF の表検出で Markdown の表にする（表の中の文字は本文から外す）
+- 続きの表: ページをまたいで続く表は、前のページの表につなぐ
 - 段組: XY-cut で読み順を復元する（2段組は左段 → 右段）
 - ヘッダー・フッター: 複数ページで同じ位置に繰り返す行と、余白のページ番号を除く
 - 画像: 元の位置に `![...](_assets/...)` を置く。同じ画像は1回だけ保存し、小さなアイコンは除く
@@ -29,6 +30,7 @@ from omni_markitdown.engines.ocr_engine import (
     OcrUnavailableError,
     is_ocr_available,
     ocr_pages,
+    run_ndlocr,
 )
 from omni_markitdown.utils.ocr_textlayer import text_layer_lines
 from omni_markitdown.utils.assets import save_visual_asset
@@ -46,7 +48,11 @@ from omni_markitdown.utils.pdf_text import (
 )
 from omni_markitdown.utils.ocr_check import extract_check_items
 from omni_markitdown.utils.pdf_annotations import attach_annotations, collect_annotations, free_text_rects
+from omni_markitdown.utils.ocr_post import issue
+from omni_markitdown.utils.page_range import parse_page_range
 from omni_markitdown.utils.reading_order import xy_cut_order
+from omni_markitdown.utils.table_merge import PageTable, column_edges, merge_continued_tables
+from omni_markitdown.utils.unicode_repair import count_broken, repair_line
 
 BBox = Tuple[float, float, float, float]
 logger = logging.getLogger("omni_markitdown")
@@ -120,6 +126,8 @@ def _drop_repeated_paragraphs(pages: Dict[int, str]) -> Dict[int, str]:
 
 
 PAGE_LINK_PREFIX = "[📄 原本"
+PAGE_MARKER_PREFIX = "<!-- p."
+PAGE_LEAD_PREFIXES = (PAGE_LINK_PREFIX, PAGE_MARKER_PREFIX)
 _ASCII_DIGITS_RE = re.compile(r"^[0-9]{1,4}$")
 _INLINE_FN_REF_RE = re.compile(r"\[\^(\d+)\]")
 _SPACE_AFTER_FN_PUNCT_RE = re.compile(r"(\[\^\d+\])[ 　]+(?=[、。，．・：；！？」』）】〕])")
@@ -266,13 +274,14 @@ def _stitch_pages(pages: List[str]) -> List[str]:
     out: List[str] = []
     for md in pages:
         paras = md.split("\n\n")
-        # 先頭の「原本ページへのリンク」はつなぎ判定から外して、そのまま先頭に残す
+        # 先頭の「原本ページへのリンク」「ページの目印」はつなぎ判定から外して、そのまま先頭に残す
         lead = []
-        while paras and paras[0].startswith(PAGE_LINK_PREFIX):
+        while paras and paras[0].startswith(PAGE_LEAD_PREFIXES):
             lead.append(paras.pop(0))
         if out and paras:
             prev = out[-1].split("\n\n")
-            merged = merge_broken_paragraphs([prev[-1], paras[0]])
+            # 前のページがリンクや目印だけなら、つなぐ相手の文が無い
+            merged = [] if prev[-1].startswith(PAGE_LEAD_PREFIXES) else merge_broken_paragraphs([prev[-1], paras[0]])
             if len(merged) == 1:
                 out[-1] = "\n\n".join(prev[:-1] + merged)
                 paras = paras[1:]
@@ -337,6 +346,13 @@ class PdfEngine(BaseEngine):
     def _convert_doc(self, doc, path: Path, config: ConversionConfig, output_dir: Path) -> ConversionResult:
         with open(path, "rb") as f:
             doc_hash = hashlib.sha256(f.read()).hexdigest()[:8]
+        source_pages = len(doc)
+        # page_nums: 変換するページの、原本でのページ番号（1始まり）
+        page_nums = list(range(1, source_pages + 1))
+        if config.pages:
+            picked = parse_page_range(config.pages, source_pages)
+            page_nums = [i + 1 for i in picked]
+            doc.select(picked)  # 開いている文書の中だけの操作で、ファイルは変わらない
         total_pages = len(doc)
         warnings: List[str] = []
 
@@ -345,13 +361,13 @@ class PdfEngine(BaseEngine):
         size_counter: Counter = Counter()
         margin_keys: Counter = Counter()
         page_lines: List[List[PLine]] = []
-        page_tables: List[List[Tuple[BBox, str]]] = []
+        page_tables: List[List[PageTable]] = []
         garbage_pages: List[int] = []
         page_looks_scanned: List[bool] = []
         page_hidden_ratio: List[float] = []
         for page in doc:
             tables = self._find_tables(page)
-            exclude = [bb for bb, _ in tables]
+            exclude = [t.bbox for t in tables]
             if config.extract_notes:
                 # フリーテキスト注釈・スタンプの文字は本文に混ぜない（注釈として別に出す）
                 exclude += free_text_rects(page)
@@ -371,7 +387,7 @@ class PdfEngine(BaseEngine):
                 size_counter[round(ln.size * 2) / 2] += k
                 if ln.bbox[3] <= h * MARGIN_RATIO or ln.bbox[1] >= h * (1 - MARGIN_RATIO):
                     seen_keys.add(_norm_repeat_key(ln.text))
-            n += sum(len(md) for _, md in tables)
+            n += sum(len(_table_to_markdown(t.rows)) for t in tables)
             margin_keys.update(seen_keys)
             page_text_len.append(n)
             page_looks_scanned.append(_looks_like_scan(page))
@@ -411,24 +427,50 @@ class PdfEngine(BaseEngine):
             ocr_targets = []
         ocr_md: Dict[int, str] = {}
         ocr_issues: Dict[int, List[Dict]] = {}
+        deskewed: Dict[int, float] = {}  # 原本のページ番号 → 直した傾き（度）
         if ocr_targets:
-            ocr_md, ocr_issues = self._ocr_pages(doc, ocr_targets, config)
+            ocr_md, ocr_issues = self._ocr_pages(doc, ocr_targets, config, page_nums, deskewed)
+
+        # 文字コード表が欠けた文字（�）だけを OCR で埋める
+        repaired: Dict[int, List[Dict]] = {}
+        broken = [i for i, lines in enumerate(page_lines) if i not in ocr_md and any(count_broken(l.text) for l in lines)]
+        if broken and config.repair_broken_text and config.auto_ocr and is_ocr_available(config):
+            repaired = self._repair_text(doc, broken, page_lines, config, page_nums)
+
+        def is_running_line(ln: PLine, h: float) -> bool:
+            """ヘッダー・フッター・ページ番号の行か"""
+            in_margin = ln.bbox[3] <= h * MARGIN_RATIO or ln.bbox[1] >= h * (1 - MARGIN_RATIO)
+            if in_margin and (_norm_repeat_key(ln.text) in repeat_keys or PAGE_NUMBER_RE.match(ln.text)):
+                return True
+            return ln.bbox[1] >= h * 0.89 and bool(PAGE_NUMBER_RE.match(ln.text))  # 余白内側のページ番号
+
+        # ページをまたいで続く表をつなぐ
+        merged_tables: List[int] = []
+        if config.merge_tables:
+            heights = [page.rect.height for page in doc]
+            merged_tables = merge_continued_tables(
+                [[] if i in ocr_md else tables for i, tables in enumerate(page_tables)],
+                [[l.bbox for l in lines if not is_running_line(l, h)] for lines, h in zip(page_lines, heights)],
+                heights,
+                [i > 0 and page_nums[i] == page_nums[i - 1] + 1 for i in range(total_pages)],
+            )
 
         pages_md: List[str] = []
         all_assets: List[VisualAsset] = []
         all_notes: List[ExtractedNote] = []
         saved_xrefs: Dict[int, VisualAsset] = {}
         check_items: List[Dict] = []
+        broken_left: Dict[int, int] = {}  # 原本のページ番号 → 直せずに残った文字化けの数
 
         for page_idx, page in enumerate(doc):
-            page_num = page_idx + 1
+            page_num = page_nums[page_idx]
             prect = page.rect
             items: List[_Item] = []
 
             # 表
             if page_idx not in ocr_md:
-                for bb, md in page_tables[page_idx]:
-                    items.append(_Item("table", bb, md))
+                for t in page_tables[page_idx]:
+                    items.append(_Item("table", t.bbox, _table_to_markdown(t.rows)))
 
             # 本文
             fn_defs: Dict[str, str] = {}
@@ -438,14 +480,7 @@ class PdfEngine(BaseEngine):
                     items.append(_Item("text", (0, 0, prect.width, prect.height), ocr_md[page_idx]))
             else:
                 h = prect.height
-                kept = []
-                for ln in page_lines[page_idx]:
-                    in_margin = ln.bbox[3] <= h * MARGIN_RATIO or ln.bbox[1] >= h * (1 - MARGIN_RATIO)
-                    if in_margin and (_norm_repeat_key(ln.text) in repeat_keys or PAGE_NUMBER_RE.match(ln.text)):
-                        continue  # ヘッダー・フッター・ページ番号
-                    if ln.bbox[1] >= h * 0.89 and PAGE_NUMBER_RE.match(ln.text):
-                        continue  # 余白内側のページ番号
-                    kept.append(ln)
+                kept = [ln for ln in page_lines[page_idx] if not is_running_line(ln, h)]
                 if config.extract_notes and kept:
                     page_sizes = Counter()
                     for ln in kept:
@@ -512,11 +547,22 @@ class PdfEngine(BaseEngine):
                 check_items.extend(extract_check_items(ocr_md[page_idx], page_num))
                 check_items.extend(ocr_issues.get(page_idx, []))
 
+            check_items.extend(repaired.get(page_idx, []))
+            n_broken = sum(count_broken(p) for p in page_parts)
+            if n_broken:
+                broken_left[page_num] = n_broken
+            if config.page_markers:
+                page_parts.insert(0, f"{PAGE_MARKER_PREFIX}{page_num} -->")
+
             pages_md.append("\n\n".join(page_parts))
 
         full_markdown = "\n\n---\n\n".join(_stitch_pages([p for p in pages_md if p.strip()])).strip()
         if garbage_pages:
             warnings.append(f"{len(garbage_pages)} ページの文字の層が壊れていた（制御文字など）ため、使わずに捨てました。")
+        if broken_left:
+            where = "、".join(f"p.{p}（{n} 字）" for p, n in list(broken_left.items())[:10])
+            more = f" ほか {len(broken_left) - 10} ページ" if len(broken_left) > 10 else ""
+            warnings.append(f"PDF の文字コード表が欠けていて、文字化けが残っています: {where}{more}。原本で確認してください。")
         if warnings:
             full_markdown = "\n".join(f"> ⚠️ {w}" for w in warnings) + "\n\n" + full_markdown
 
@@ -527,13 +573,17 @@ class PdfEngine(BaseEngine):
             source_path=path,
             metadata={
                 "format": "pdf",
-                "pages_count": total_pages,
+                "pages_count": source_pages,
+                "converted_pages": page_nums,
                 "is_scanned_likely": any(scanned),
-                "scanned_pages": [i + 1 for i, s in enumerate(scanned) if s],
-                "hidden_text_layer_pages": [i + 1 for i, s in enumerate(hidden_layer) if s],
-                "ocr_pages": sorted(i + 1 for i in ocr_md),
+                "scanned_pages": [page_nums[i] for i, s in enumerate(scanned) if s],
+                "hidden_text_layer_pages": [page_nums[i] for i, s in enumerate(hidden_layer) if s],
+                "ocr_pages": sorted(page_nums[i] for i in ocr_md),
                 "text_length": sum(page_text_len),
-                "garbage_text_pages": [i + 1 for i in garbage_pages],
+                "garbage_text_pages": [page_nums[i] for i in garbage_pages],
+                "deskewed_pages": deskewed,
+                "repaired_text_pages": [page_nums[i] for i in sorted(repaired)],
+                "merged_table_pages": [page_nums[i] for i in merged_tables],
                 "warnings": warnings,
                 "ocr_check": check_items,
             },
@@ -556,7 +606,7 @@ class PdfEngine(BaseEngine):
             return ""
 
     @staticmethod
-    def _find_tables(page) -> List[Tuple[BBox, str]]:
+    def _find_tables(page) -> List[PageTable]:
         """罫線のあるページだけ表を探す（表検出は重いため）"""
         try:
             if len(page.get_drawings()) < 4:
@@ -567,11 +617,12 @@ class PdfEngine(BaseEngine):
         out = []
         for t in found:
             try:
-                md = _table_to_markdown(t.extract())
+                rows = t.extract()
+                md = _table_to_markdown(rows)
             except Exception:
                 continue
             if md and len(t.rows) >= 2:
-                out.append((tuple(t.bbox), md))
+                out.append(PageTable(tuple(t.bbox), rows, column_edges(t)))
         return out
 
     @staticmethod
@@ -589,9 +640,36 @@ class PdfEngine(BaseEngine):
         return text
 
     @staticmethod
-    def _ocr_pages(doc, targets: List[int], config: ConversionConfig) -> Tuple[Dict[int, str], Dict[int, List[Dict]]]:
+    def _repair_text(doc, targets: List[int], page_lines: List[List[PLine]], config: ConversionConfig,
+                     page_nums: Sequence[int]) -> Dict[int, List[Dict]]:
+        """文字化けのあるページを OCR し、化けた文字だけを埋める（page_lines を書き換える）。
+        直したページごとに、照合リストの項目を返す"""
+        done: Dict[int, List[Dict]] = {}
+        with tempfile.TemporaryDirectory(prefix="omni_repair_") as tmp:
+            imgs = {i: Path(tmp) / f"page{i + 1:05d}.png" for i in targets}
+            for i, p in imgs.items():
+                doc[i].get_pixmap(dpi=_ocr_dpi(doc[i], config)).save(str(p))
+            try:
+                blocks = run_ndlocr(list(imgs.values()), config)
+            except Exception as e:  # 本文は取れているので、変換は止めない（残った文字化けは警告に出る）
+                logger.warning("文字化けの補正に使う OCR が失敗しました: %s", e)
+                return done
+        for i, p in imgs.items():
+            scale = _ocr_dpi(doc[i], config) / 72
+            for k, ln in enumerate(page_lines[i]):
+                fixed = repair_line(ln, blocks.get(p, []), scale)
+                if fixed is not ln:
+                    page_lines[i][k] = fixed
+                    done.setdefault(i, []).append(
+                        issue(page_nums[i], "文字化けを補正", fixed.text[:60], "化けた文字を OCR で埋めた行。原本で確認"))
+        return done
+
+    @staticmethod
+    def _ocr_pages(doc, targets: List[int], config: ConversionConfig, page_nums: Sequence[int],
+                   deskewed: Dict[int, float]) -> Tuple[Dict[int, str], Dict[int, List[Dict]]]:
         """指定ページを画像にして ndlocr-lite で OCR する（16ページずつ。進み具合をログに出す）。
-        文字層があれば、読み飛ばしの穴埋めに使う。照合リストに出す要確認の候補も返す"""
+        文字層があれば、読み飛ばしの穴埋めに使う。照合リストに出す要確認の候補も返す。
+        傾きを直したページは deskewed に書き込む"""
         result: Dict[int, str] = {}
         issues: Dict[int, List[Dict]] = {}
         chunk = 16
@@ -606,11 +684,14 @@ class PdfEngine(BaseEngine):
                     doc[i].get_pixmap(dpi=dpi).save(str(p))
                     imgs.append(p)
                     layers.append(text_layer_lines(doc[i], dpi / 72) if config.ocr_crosscheck_text_layer else None)
-                pages = ocr_pages(imgs, config, text_layers=layers, page_numbers=[i + 1 for i in part])
+                pages = ocr_pages(imgs, config, text_layers=layers, page_numbers=[page_nums[i] for i in part])
             for i, r in zip(part, pages):
                 result[i] = r.markdown
                 issues[i] = r.issues
+                if r.straightened:
+                    deskewed[page_nums[i]] = r.deskew_angle
+                    logger.info("p.%d の傾き・ゆがみ（%.1f°）を直して OCR しました", page_nums[i], r.deskew_angle)
                 for n in r.notes:
-                    logger.debug("p.%d 文字層で補正: %s", i + 1, n)
+                    logger.debug("p.%d 文字層で補正: %s", page_nums[i], n)
             logger.info("OCR %d / %d ページ", min(start + chunk, len(targets)), len(targets))
         return _drop_repeated_paragraphs(result), issues

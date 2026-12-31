@@ -36,6 +36,12 @@ omni-markitdown "C:\path\to\lecture.pdf" -o "C:\path\to\output.md" --assets-dir 
 # 日本語スキャン文献・縦書き・多段組OCR変換
 omni-markitdown "C:\path\to\old_law_book.pdf" -o "C:\path\to\output.md" --ocr
 
+# 斜めに撮った写真・横倒しのスキャン・罫線の無い表を読むための追加モデル（計185MB、1回だけ。取得前にユーザーの了承を得る）
+omni-markitdown --download-models
+
+# 長いPDFを一部だけ変換し、原本のページ番号の目印（<!-- p.12 -->）を付ける
+omni-markitdown "C:\path\to\long.pdf" -o "C:\path\to\output.md" --pages 1-20 --page-markers
+
 # 音声ファイルの文字起こし
 omni-markitdown "C:\path\to\lecture.mp3" -o "C:\path\to\output.md" --transcribe
 ```
@@ -65,7 +71,7 @@ print(f"脚注・コメント: {len(res.notes)} 件")
 ### 3. MCP ツール利用 (AIアシスタント)
 
 エージェントは設定された MCP サーバー `omni-markitdown` を介して、以下のツールを呼び出せます：
-- `convert_to_markdown(file_path, extract_images, extract_notes, transcribe_audio)`: ファイルを構造化Markdownに変換。
+- `convert_to_markdown(file_path, extract_images, extract_notes, transcribe_audio, ocr, pages, page_markers)`: ファイルを構造化Markdownに変換。長いPDFは `pages="1-20"` のように区切って読み、出典のページが要るときは `page_markers=True`。
 - `inspect_document(file_path)`: ファイルを変換せずに形式・ページ数・画像数・脚注数を高速確認。
 
 ---
