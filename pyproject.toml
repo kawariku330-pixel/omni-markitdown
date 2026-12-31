@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "omni-markitdown"
-version = "1.2.0"
+version = "1.3.0"
 description = "最強のマルチモーダルMarkdown変換・構造化エンジン (MarkItDown + NDLOCR-Lite)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -15,6 +15,10 @@ license-files = [
     "omni_markitdown/_vendor/ndlocr_lite/LICENCE",
     "omni_markitdown/_vendor/ndlocr_lite/LICENCE_DEPENDENCIES",
     "omni_markitdown/_vendor/ndlocr_lite/NOTICE.md",
+    "omni_markitdown/_vendor/mineru/LICENSE.md",
+    "omni_markitdown/_vendor/mineru/NOTICE.md",
+    "omni_markitdown/_vendor/mineru/lynxtsr/LICENSE",
+    "omni_markitdown/_vendor/mineru/lynxtsr/NOTICE",
 ]
 authors = [
     {name = "kawariku330-pixel"}
@@ -52,8 +56,8 @@ all = [
 omni-markitdown = "omni_markitdown.cli:main"
 
 [tool.setuptools.package-data]
-# 同封の ndlocr-lite（モデル・設定・ライセンス）
-omni_markitdown = ["_vendor/ndlocr_lite/**/*"]
+# 同封の ndlocr-lite（モデル・設定・ライセンス）と、MinerU から写したコード
+omni_markitdown = ["_vendor/ndlocr_lite/**/*", "_vendor/mineru/**/*"]
 
 [tool.setuptools.packages.find]
 include = ["omni_markitdown*"]

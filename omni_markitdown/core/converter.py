@@ -66,7 +66,7 @@ class OmniConverter:
 
         for engine in self.engines:
             if engine.can_handle(path):
-                return self._apply_fixes(engine.convert(path, self.config, out_dir))
+                return self._apply_fixes(self._warn_unused_pages(engine.convert(path, self.config, out_dir)))
 
         # プレーンテキスト/Markdownフォールバック。
         # 対応していないバイナリ（.doc / .ppt など）を文字として読むと意味のない文字が出るので、エラーにする
@@ -78,11 +78,18 @@ class OmniConverter:
                 if path.suffix.lower() in (".doc", ".ppt", ".xls"):
                     hint = "（Word / PowerPoint で .docx / .pptx に保存し直してください）" if path.suffix.lower() != ".xls" else ""
                 raise ValueError(f"対応していない形式です: {path.suffix or '(拡張子なし)'}{hint}")
-        return ConversionResult(
+        return self._warn_unused_pages(ConversionResult(
             markdown=_read_text_any_encoding(path),
             source_path=path,
             metadata={"format": "plain_text"}
-        )
+        ))
+
+    def _warn_unused_pages(self, result: ConversionResult) -> ConversionResult:
+        """ページ範囲は PDF にしか効かない。黙って全体を変換せず、警告に出す"""
+        if self.config.pages and result.metadata.get("format") != "pdf":
+            result.metadata.setdefault("warnings", []).append(
+                "ページ範囲の指定は PDF だけに効きます。この文書は全体を変換しました。")
+        return result
 
     def _apply_fixes(self, result: ConversionResult) -> ConversionResult:
         """手直し表（fixes_file）を最後に当てる。当たらなかったものは警告に出す"""

@@ -47,6 +47,20 @@ class ConversionConfig:
     # ndlocr-lite の実行コマンド。未指定なら環境変数 OMNI_NDLOCR_CMD → PATH 上の ndlocr-lite の順に探す
     ndlocr_command: Optional[str] = None
     pdf_ocr_dpi: int = 200
+    # 変換する PDF のページ（「1-3,8,20-」。1始まり）。None なら全ページ
+    pages: Optional[str] = None
+    # 各ページの先頭に、原本のページ番号の目印（<!-- p.12 -->）を置く
+    page_markers: bool = False
+    # ページをまたいで続く罫線の表を1つにつなぐ
+    merge_tables: bool = True
+    # 文字コード表が欠けて「�」になった文字を、OCR が使えればその文字だけ埋める
+    repair_broken_text: bool = True
+    # 傾いたスキャンをまっすぐにしてから OCR する
+    ocr_deskew: bool = True
+    # 追加モデル（--download-models）があれば、台形のゆがみ・横倒しも直し、罫線の無い表も読む
+    ocr_layout_model: bool = True
+    # 長さの割に文字が少ない行（途中の読み飛ばし）を読み直して補う
+    ocr_reread_skips: bool = True
     # OCRしたページの先頭に、原本ページ画像（_assets/page_pNNN_*.jpg）へのリンクを置く
     ocr_page_links: bool = True
     # OCRで読んだ金額・日付・番号などの照合リスト（<出力名>.ocr_check.md）を書き出す

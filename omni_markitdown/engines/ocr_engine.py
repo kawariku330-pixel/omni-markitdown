@@ -15,6 +15,7 @@ ORDER（ndlocr-lite の XY-cut による読み順）に並べて Markdown にす
 読み取ったあとの整え方（ocr_pages）:
 - FAX の送受信記録の行を本文から外し、ページの頭に1行でまとめる
 - 細長い枠の記号のかけらを「↓」に戻す
+- 途中を読み飛ばした疑いのある行を、分割するなどして読み直す（reread）
 - 文字層（スキャナ・スマホの見えない文字）があれば、読み飛ばし・読み落としを補う
 - チェック欄（□・口・図・凹 など）を画像で確かめて ☑／☐ にする
 - 罫線の表を画像から見つけ、表の中の行を Markdown の表に組む
@@ -41,7 +42,8 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from omni_markitdown.core.models import ConversionConfig, ConversionResult
 from omni_markitdown.engines.base import BaseEngine
-from omni_markitdown.utils import ocr_post
+from omni_markitdown.utils import cell_tables, ocr_post, page_layout, reread
+from omni_markitdown.utils.deskew import Deskewed, deskew_file
 from omni_markitdown.utils.file_guard import verify_file_readable
 from omni_markitdown.utils.ocr_check import extract_check_items
 from omni_markitdown.utils.pdf_text import ends_sentence, merge_broken_paragraphs, normalize_ocr_punctuation
@@ -84,6 +86,10 @@ class OcrPageResult:
     markdown: str
     issues: List[Dict] = field(default_factory=list)  # 照合リストに出す要確認の候補
     notes: List[str] = field(default_factory=list)    # 文字層から補った内容など
+    straightened: bool = False                        # 傾き・ゆがみ・横倒しを直してから読んだか
+    deskew_angle: float = 0.0                         # まっすぐにしたときの、元の傾き（度）
+    lines_count: int = 0                              # 読み取った行の数
+    vertical: bool = False                            # 縦書きの行が半分を超える
 
 
 def sort_blocks_reading_order(blocks: List[TextBlock], is_vertical: Optional[bool] = None) -> List[TextBlock]:
@@ -561,7 +567,8 @@ def _comma_style(blocks: Sequence[TextBlock]) -> str:
 
 def process_page(blocks: List[TextBlock], page_w: float, page_h: float, image: Optional[Path],
                  config: ConversionConfig, page: int = 1, text_layer=None,
-                 user_misreads: Sequence[Tuple[str, str]] = ()) -> OcrPageResult:
+                 user_misreads: Sequence[Tuple[str, str]] = (),
+                 layout_tables: Sequence[Tuple[float, float, float, float]] = ()) -> OcrPageResult:
     """1ページ分の行を整えて Markdown にする"""
     from omni_markitdown.utils import ocr_vision  # opencv が無くても読み込める（中で確かめる）
 
@@ -578,6 +585,7 @@ def process_page(blocks: List[TextBlock], page_w: float, page_h: float, image: O
             fax_line = ocr_post.fax_record_line([blocks[i].text for i in sorted(hits)])
             blocks = [b for i, b in enumerate(blocks) if i not in hits]
 
+    doubtful_lines: List[str] = []
     bw = None
     if image is not None and (config.ocr_checkboxes or config.ocr_tables):
         bw = ocr_vision.load_binary(image)
@@ -589,6 +597,16 @@ def process_page(blocks: List[TextBlock], page_w: float, page_h: float, image: O
             cx, cy = (b.bbox[0] + b.bbox[2]) / 2, (b.bbox[1] + b.bbox[3]) / 2
             if not any(t.cell_of(cx, cy) is not None for t in ruled):
                 b.text = "↓"
+
+    # 途中を読み飛ばした行の読み直し
+    if image is not None and config.ocr_reread_skips:
+        cv2, np = ocr_vision._cv()
+        pixels = cv2.imdecode(np.fromfile(str(image), np.uint8), cv2.IMREAD_COLOR) if cv2 is not None else None
+        if pixels is not None:
+            filled, doubtful = reread.fill_skipped(blocks, pixels)
+            issues += [ocr_post.issue(page, "読み飛ばしを補正", b.text, "読み直して抜けていた文字を補った。原本で確認")
+                       for b in filled]
+            doubtful_lines = [b.text for b in doubtful]
 
     # 文字層との照合
     if text_layer and config.ocr_crosscheck_text_layer:
@@ -613,7 +631,10 @@ def process_page(blocks: List[TextBlock], page_w: float, page_h: float, image: O
             b.text = ocr_post.fix_line_end_period(b.text, comma)
 
     # 要確認: 読み飛ばしの疑い・信頼度の低い行（照合リストのみ。本文は直さない）
-    issues += ocr_post.line_issues(blocks, page, line_h)
+    found = ocr_post.line_issues(blocks, page, line_h)
+    listed = {i["value"] for i in found if i["kind"] == "読み飛ばしの疑い"}
+    issues += found + [ocr_post.issue(page, "読み飛ばしの疑い", s, "行の長さの割に文字が少なく、読み直しても決められなかった")
+                       for s in doubtful_lines if s not in listed]
 
     # チェック欄
     if config.ocr_checkboxes:
@@ -622,7 +643,7 @@ def process_page(blocks: List[TextBlock], page_w: float, page_h: float, image: O
 
     blocks = sort_blocks_reading_order(blocks)
 
-    # 罫線の表
+    # 罫線の表と、レイアウト認識モデルが見つけた表
     tables: List[Tuple[int, str]] = []
     if config.ocr_tables and bw is not None and blocks:
         for t in ruled:
@@ -641,6 +662,7 @@ def process_page(blocks: List[TextBlock], page_w: float, page_h: float, image: O
                 tables.append((min(used), md))
                 for i in used:
                     blocks[i].text = ""  # 表に入れた行は本文から外す（位置は表の挿入に使う）
+        tables += _layout_tables(blocks, image, layout_tables, ruled, line_h)
         if tables:
             # 本文から外した行は空の行として残っているので、挿入位置を数え直してから消す
             keep: List[TextBlock] = []
@@ -649,7 +671,7 @@ def process_page(blocks: List[TextBlock], page_w: float, page_h: float, image: O
                 remap[i] = len(keep)
                 if b.text:
                     keep.append(b)
-            tables = [(remap[pos], md) for pos, md in tables]
+            tables = sorted((remap[pos], md) for pos, md in tables)
             blocks = keep
 
     md = blocks_to_markdown(blocks, keep_lines=config.ocr_keep_lines, tables=tables)
@@ -662,21 +684,76 @@ def process_page(blocks: List[TextBlock], page_w: float, page_h: float, image: O
     return OcrPageResult(md, issues, notes)
 
 
+def _layout_tables(blocks: List[TextBlock], image: Optional[Path], boxes: Sequence[Tuple[float, float, float, float]],
+                   ruled: Sequence, line_h: Optional[float]) -> List[Tuple[int, str]]:
+    """モデルが見つけた表をマスごとに読み直し、(挿入位置, Markdown) を返す。表に入れた行は空にする"""
+    from omni_markitdown.utils import ocr_vision
+
+    out: List[Tuple[int, str]] = []
+    img = None
+    for x0, y0, x1, y1 in boxes:
+        # 罫線から組めた表は、そちらを使う
+        if any(t.bbox[0] < x1 and x0 < t.bbox[2] and t.bbox[1] < y1 and y0 < t.bbox[3] for t in ruled):
+            continue
+        used = [i for i, b in enumerate(blocks) if b.text
+                and x0 <= (b.bbox[0] + b.bbox[2]) / 2 <= x1 and y0 <= (b.bbox[1] + b.bbox[3]) / 2 <= y1]
+        old = "".join(blocks[i].text for i in used)
+        # 縦書きの表と、印を画像で確かめたチェック欄は、読み直すと崩れるので触らない
+        if not used or any(blocks[i].is_vertical for i in used) or any(c in old for c in "☑☐"):
+            continue
+        if img is None:
+            cv2, np = ocr_vision._cv()
+            img = cv2.imdecode(np.fromfile(str(image), np.uint8), cv2.IMREAD_COLOR)
+        rows = cell_tables.read_table(img, (x0, y0, x1, y1), line_h)
+        if not rows or sum(any(r[c] for r in rows) for c in range(len(rows[0]))) < 2:
+            continue
+        if len("".join(map("".join, rows))) < 0.6 * len(old):
+            continue  # 読めた文字が大幅に減るなら、元の行のほうがよい
+        md = ocr_vision.table_markdown({(r, c): [s] for r, row in enumerate(rows) for c, s in enumerate(row) if s},
+                                       len(rows), len(rows[0]))
+        if md:
+            out.append((min(used), md))
+            for i in used:
+                blocks[i].text = ""
+    return out
+
+
 def ocr_pages(images: Sequence[Path], config: ConversionConfig,
               text_layers: Optional[Sequence] = None,
               page_numbers: Optional[Sequence[int]] = None) -> List[OcrPageResult]:
     """画像ごとに OCR して整えた結果を返す（images と同じ順）
 
     text_layers: 画像ごとの文字層の行（ocr_textlayer.LayerLine の一覧。無ければ None）"""
-    xmls = run_ndlocr_xml(images, config)
     user_misreads = ocr_post.load_misreads(config.ocr_misreads_file)
     out: List[OcrPageResult] = []
-    for k, img in enumerate(images):
-        xml = xmls.get(img, "")
-        blocks, w, h = parse_ndlocr_page(xml) if xml else ([], 0.0, 0.0)
-        layer = text_layers[k] if text_layers else None
-        page = page_numbers[k] if page_numbers else k + 1
-        out.append(process_page(blocks, w, h, img, config, page, layer, user_misreads))
+    with tempfile.TemporaryDirectory(prefix="omni_deskew_") as tmp:
+        # ゆがんだページは、まっすぐにした画像に差し替えて、OCR も後処理もその画像で行う
+        straight: List[Optional[Deskewed]] = []
+        found: List[Sequence[Tuple[float, float, float, float]]] = []
+        for k, img in enumerate(images):
+            dst = Path(tmp) / f"page{k:05d}.png"
+            layout = page_layout.analyze(img, dst, config.ocr_deskew) if config.ocr_layout_model else None
+            if layout:
+                straight.append(layout.fixed)
+                found.append(layout.tables)
+            else:
+                straight.append(deskew_file(img, dst) if config.ocr_deskew else None)
+                found.append(())
+        sources = [d.path if d else img for d, img in zip(straight, images)]
+        xmls = run_ndlocr_xml(sources, config)
+        for k, (img, fixed) in enumerate(zip(sources, straight)):
+            xml = xmls.get(img, "")
+            blocks, w, h = parse_ndlocr_page(xml) if xml else ([], 0.0, 0.0)
+            layer = text_layers[k] if text_layers else None
+            if layer and fixed:
+                layer = fixed.move_lines(layer)
+            page = page_numbers[k] if page_numbers else k + 1
+            res = process_page(blocks, w, h, img, config, page, layer, user_misreads, found[k])
+            res.lines_count = len(blocks)
+            res.vertical = sum(1 for b in blocks if b.is_vertical) > len(blocks) / 2
+            res.straightened = fixed is not None
+            res.deskew_angle = fixed.angle if fixed else 0.0
+            out.append(res)
     return out
 
 
@@ -715,11 +792,7 @@ class OcrEngine(BaseEngine):
                 metadata={"format": "image", "ocr": False, "warnings": [warning + " " + INSTALL_HINT]},
             )
 
-        xml = run_ndlocr_xml([path], config).get(path, "")
-        blocks, w, h = parse_ndlocr_page(xml) if xml else ([], 0.0, 0.0)
-        n_lines = len(blocks)
-        vertical = sum(1 for b in blocks if b.is_vertical) > len(blocks) / 2 if blocks else False
-        res = process_page(blocks, w, h, path, config, 1, None, ocr_post.load_misreads(config.ocr_misreads_file))
+        res = ocr_pages([path], config)[0]
         md = res.markdown
         if config.ocr_page_links:
             try:
@@ -734,8 +807,9 @@ class OcrEngine(BaseEngine):
                 "format": "ocr",
                 "ocr": True,
                 "engine": "ndlocr-lite",
-                "lines_count": n_lines,
+                "lines_count": res.lines_count,
                 "ocr_check": extract_check_items(md, 1) + res.issues,
-                "vertical": vertical,
+                "vertical": res.vertical,
+                "deskew_angle": res.deskew_angle,
             },
         )
